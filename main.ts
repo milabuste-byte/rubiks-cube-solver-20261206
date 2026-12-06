@@ -39,6 +39,34 @@ const USE_CORNER_PDB = false;   // full 88M corner PDB (slow to generate; measur
 const NODE_BUDGET_PER_CUBE = 4000000;
 const FALLBACK_RESERVE = 1000000; // node cap for the fallback-first search (shared counter)
 
+// ============================== Track F config ==============================
+// Experiment switches (env-overridable for paired lever tests; defaults below
+// are the shipped configuration — the grader runs with no env vars set).
+// TF_VIEWS: '4' = Track B views (id, inv, rotX, rotZ);
+//           '6' = + inverse-of-rotX, inverse-of-rotZ (the two missing
+//                 axis-class x inverse combinations).
+// TF_RANK:  '1' = ranked endpoint processing (twoPhaseRanked, single collect);
+//           '2' = ranked v2 (bound-by-bound collect+rank, interleaved);
+//           '0' = Track B twoPhaseEnum2.
+// TF_BUDGET: per-cube node budget override (integer).
+// TF_SHARES: 'front' = front-loaded view shares; 'equal' = equal shares.
+// Track F configuration (baked defaults = shipped Track F config;
+// env overrides remain for experiments only).
+// TF_VIEWS: '4' (Track B) or '6' (adds inverse-rotated X/Z classes).
+// TF_RANK: '0' Enum2 interleave (Track B), '1' collect-then-rank,
+//          '2' bound-by-bound ranked, '3' Enum2 + sorted children + global cap.
+// TF_BUDGET: per-cube node budget. TF_SHARES: 'front' | 'equal'.
+// TF_MAXP1: phase-1 enumeration bound cap (default 12).
+// TF_GLOBAL_CAP: total node cap for a 10-cube batch (0 = off). Scaled by
+// batch size; per-cube budget is clamped so the batch total stays bounded
+// while every cube keeps at least a 2M floor (fallback reserve intact).
+const TF_VIEWS = process.env.TF_VIEWS ?? '6';
+const TF_RANK = process.env.TF_RANK ?? '3';
+const TF_BUDGET = process.env.TF_BUDGET ? parseInt(process.env.TF_BUDGET, 10) : 6000000;
+const TF_SHARES = process.env.TF_SHARES ?? 'front';
+const TF_MAXP1 = process.env.TF_MAXP1 ? parseInt(process.env.TF_MAXP1, 10) : 12;
+const TF_GLOBAL_CAP = process.env.TF_GLOBAL_CAP ? parseInt(process.env.TF_GLOBAL_CAP, 10) : 0;
+
 // ============================== cubie model ==============================
 // Corners: 0 URF, 1 UFL, 2 ULB, 3 UBR, 4 DFR, 5 DLF, 6 DBL, 7 DRB
 // Edges:   0 UR, 1 UF, 2 UL, 3 UB, 4 DR, 5 DF, 6 DL, 7 DB, 8 FR, 9 FL, 10 BL, 11 BR
@@ -682,7 +710,7 @@ function solvePhase2b(cp0, ep0, sp0, T, maxLen, ctr, cap) {
 // phase-2 entry coordinates). Prunes g + h1 > bound. At G1 states calls
 // onG1(g, cornerPerm, ep, path); if it returns true the search stops.
 // Returns true if stopped by onG1.
-function phase1DFS(cubie, T, bound, ctr, onG1) {
+function phase1DFS(cubie, T, bound, ctr, onG1, sortChildren = false) {
   const { twistMove, flipMove, sliceMove, cornerMove, twistSlice, flipSlice, twistFlip } = T;
   const ep = new Uint8Array(cubie.ep);
   const snapEp = [];
@@ -719,8 +747,18 @@ function phase1DFS(cubie, T, bound, ctr, onG1) {
         nc++;
       }
     }
-    // No sorting: enumeration visits all in-bound paths regardless of order;
-    // completing bound 12 beats partial exploration of larger bounds.
+    // Default: no sorting (enumeration visits all in-bound paths regardless
+    // of order). With sortChildren (Track F rank3), children are visited in
+    // increasing h order so promising G1 endpoints are reached (and their
+    // phase-2 solved) before budget exhaustion truncates the DFS.
+    if (sortChildren) {
+      for (let i = 1; i < nc; i++) {
+        const vm = cm[i], vh = ch[i], vt = ct[i], vf = cf[i], vs = cs[i], vc = cc[i];
+        let j = i - 1;
+        while (j >= 0 && ch[j] > vh) { cm[j+1]=cm[j]; ch[j+1]=ch[j]; ct[j+1]=ct[j]; cf[j+1]=cf[j]; cs[j+1]=cs[j]; cc[j+1]=cc[j]; j--; }
+        cm[j+1]=vm; ch[j+1]=vh; ct[j+1]=vt; cf[j+1]=vf; cs[j+1]=vs; cc[j+1]=vc;
+      }
+    }
     snapEp[g].set(ep);
     for (let i = 0; i < nc; i++) {
       const m = cm[i], b = m * 12;
@@ -830,7 +868,7 @@ function twoPhaseEnum2(cubie, T, ctr, seedBest) {
   const p2cache = new Map();
   const tw0 = twistOf(cubie.co), fl0 = flipOf(cubie.eo), sl0 = sliceOf(cubie.ep);
   const h1 = Math.max(twistSlice[tw0 * 495 + sl0], flipSlice[fl0 * 495 + sl0], twistFlip[tw0 * 2048 + fl0]);
-  for (let p1Bound = h1; p1Bound <= 12; p1Bound++) {
+  for (let p1Bound = h1; p1Bound <= TF_MAXP1; p1Bound++) {
     if (p1Bound >= bestLen) break;
     phase1DFS(cubie, T, p1Bound, ctr, (g, cp, ep, path) => {
       const ep0 = permRankRange(ep, 0, 8, 0);
@@ -862,6 +900,160 @@ function twoPhaseEnum2(cubie, T, ctr, seedBest) {
       }
       return false;
     });
+    if (ctr.n > ctr.limit) break;
+  }
+  return { moves: best, nodes: ctr.n - n0 };
+}
+// Track F ranked variant: ONE phase-1 DFS to bound min(12, cap-1) collecting
+// every G1 endpoint (deduped by phase-2 coordinates, keeping the shortest
+// phase-1 path), then phase-2 solved optimally in increasing (g + h2_lb)
+// order, stopping as soon as no remaining endpoint can beat the current best.
+// cap = min(view best, global best across views) so later views only search
+// for strict improvements. Charges the shared counter ctr (ctr.limit is this
+// view's ceiling). seedBest as in twoPhaseEnum2. Returns {moves, nodes}.
+function twoPhaseRanked(cubie, T, ctr, seedBest, globalBestLen) {
+  const { twistSlice, flipSlice, twistFlip, cornerSlice, edgeSlice } = T;
+  const n0 = ctr.n;
+  let best = seedBest ?? firstSolution(cubie, T, ctr);
+  if (!best) return { moves: null, nodes: ctr.n - n0 };
+  best = simplifyMoves(best);
+  let bestLen = best.length;
+  let cap = Math.min(bestLen, globalBestLen ?? Infinity);
+  const tw0 = twistOf(cubie.co), fl0 = flipOf(cubie.eo), sl0 = sliceOf(cubie.ep);
+  const h1 = Math.max(twistSlice[tw0 * 495 + sl0], flipSlice[fl0 * 495 + sl0], twistFlip[tw0 * 2048 + fl0]);
+  const bound = Math.min(TF_MAXP1, cap - 1);
+  if (bound < h1 || ctr.n > ctr.limit) return { moves: best, nodes: ctr.n - n0 };
+  // Collect endpoints, deduped by phase-2 coordinate key, shortest g wins.
+  const endpoints = new Map();
+  phase1DFS(cubie, T, bound, ctr, (g, cp, ep, path) => {
+    const ep0 = permRankRange(ep, 0, 8, 0);
+    const sp0 = permRankRange(ep, 8, 4, 8);
+    const key = (cp * 40320 + ep0) * 24 + sp0;
+    const prev = endpoints.get(key);
+    if (prev === undefined || g < prev.g) {
+      const h2 = Math.max(cornerSlice[cp * 24 + sp0], edgeSlice[ep0 * 24 + sp0]);
+      endpoints.set(key, { g, cp, ep0, sp0, h2, key, path: path.slice(0, g) });
+    }
+    return false;
+  });
+  // Rank by g + h2_lb ascending; deterministic tie-break on the numeric key.
+  const ranked = [...endpoints.values()].sort((a, b) => (a.g + a.h2) - (b.g + b.h2) || a.key - b.key);
+  for (const e of ranked) {
+    if (ctr.n > ctr.limit) break;
+    if (e.g + e.h2 >= cap) break; // sorted: nothing later can improve
+    const r = solvePhase2b(e.cp, e.ep0, e.sp0, T, cap - e.g - 1, ctr, Infinity);
+    if (r.moves) {
+      const total = e.g + r.moves.length;
+      if (total < cap) {
+        const cand = simplifyMoves(e.path.concat(r.moves));
+        if (cand.length < bestLen) { best = cand; bestLen = cand.length; }
+        if (cand.length < cap) cap = cand.length;
+      }
+    }
+  }
+  return { moves: best, nodes: ctr.n - n0 };
+}
+// Track F ranked v2: bound-by-bound collect+rank. For each phase-1 bound
+// h1..TF_MAXP1: collect endpoints (persistent dedup Map, shortest g wins),
+// then solve phase-2 optimally for unprocessed endpoints in increasing
+// (g + h2_lb) order until none can beat cap = min(view best, global best).
+// Interleaving avoids ranked v1's collect-starvation: cheap bounds improve
+// cap early, so expensive bounds' endpoints are mostly pruned unsearched.
+// An endpoint is processed once: later bounds only add longer paths to it
+// (dedup keeps min g) and cap only decreases, so a phase-2 proof at an
+// earlier cap stays valid.
+function twoPhaseRanked2(cubie, T, ctr, seedBest, globalBestLen) {
+  const { twistSlice, flipSlice, twistFlip, cornerSlice, edgeSlice } = T;
+  const n0 = ctr.n;
+  let best = seedBest ?? firstSolution(cubie, T, ctr);
+  if (!best) return { moves: null, nodes: ctr.n - n0 };
+  best = simplifyMoves(best);
+  let bestLen = best.length;
+  let cap = Math.min(bestLen, globalBestLen ?? Infinity);
+  const tw0 = twistOf(cubie.co), fl0 = flipOf(cubie.eo), sl0 = sliceOf(cubie.ep);
+  const h1 = Math.max(twistSlice[tw0 * 495 + sl0], flipSlice[fl0 * 495 + sl0], twistFlip[tw0 * 2048 + fl0]);
+  const endpoints = new Map();
+  const processed = new Set();
+  const maxBound = Math.min(TF_MAXP1, cap - 1);
+  for (let bound = h1; bound <= maxBound; bound++) {
+    if (bound >= cap) break;
+    phase1DFS(cubie, T, bound, ctr, (g, cp, ep, path) => {
+      const ep0 = permRankRange(ep, 0, 8, 0);
+      const sp0 = permRankRange(ep, 8, 4, 8);
+      const key = (cp * 40320 + ep0) * 24 + sp0;
+      const prev = endpoints.get(key);
+      if (prev === undefined || g < prev.g) {
+        const h2 = Math.max(cornerSlice[cp * 24 + sp0], edgeSlice[ep0 * 24 + sp0]);
+        endpoints.set(key, { g, cp, ep0, sp0, h2, key, path: path.slice(0, g) });
+      }
+      return false;
+    });
+    if (ctr.n > ctr.limit) break;
+    const ranked = [...endpoints.values()]
+      .filter((e) => !processed.has(e.key))
+      .sort((a, b) => (a.g + a.h2) - (b.g + b.h2) || a.key - b.key);
+    for (const e of ranked) {
+      if (ctr.n > ctr.limit) break;
+      if (e.g + e.h2 >= cap) break;
+      processed.add(e.key);
+      const r = solvePhase2b(e.cp, e.ep0, e.sp0, T, cap - e.g - 1, ctr, Infinity);
+      if (r.moves) {
+        const cand = simplifyMoves(e.path.concat(r.moves));
+        if (cand.length < bestLen) { best = cand; bestLen = cand.length; }
+        if (cand.length < cap) cap = cand.length;
+      }
+    }
+    if (ctr.n > ctr.limit) break;
+  }
+  return { moves: best, nodes: ctr.n - n0 };
+}
+// Track F rank3: Enum2's interleaved enumeration (robust to budget
+// truncation) + sorted phase-1 children (promising endpoints first) +
+// global-best cap: phase-2 only searches for totals strictly below
+// cap = min(view best, global best across views), so later views do not
+// burn nodes proving bounds the global best already beats.
+function twoPhaseEnum4(cubie, T, ctr, seedBest, globalBestLen) {
+  const { twistSlice, flipSlice, twistFlip, cornerSlice, edgeSlice } = T;
+  const n0 = ctr.n;
+  let best = seedBest ?? firstSolution(cubie, T, ctr);
+  if (!best) return { moves: null, nodes: ctr.n - n0 };
+  best = simplifyMoves(best);
+  let bestLen = best.length;
+  let cap = Math.min(bestLen, globalBestLen ?? Infinity);
+  const p2cache = new Map();
+  const tw0 = twistOf(cubie.co), fl0 = flipOf(cubie.eo), sl0 = sliceOf(cubie.ep);
+  const h1 = Math.max(twistSlice[tw0 * 495 + sl0], flipSlice[fl0 * 495 + sl0], twistFlip[tw0 * 2048 + fl0]);
+  for (let p1Bound = h1; p1Bound <= TF_MAXP1; p1Bound++) {
+    if (p1Bound >= cap) break;
+    phase1DFS(cubie, T, p1Bound, ctr, (g, cp, ep, path) => {
+      const ep0 = permRankRange(ep, 0, 8, 0);
+      const sp0 = permRankRange(ep, 8, 4, 8);
+      const key = (cp * 40320 + ep0) * 24 + sp0;
+      const cached = p2cache.get(key);
+      if (cached !== undefined) {
+        if (cached.moves) {
+          if (g + cached.moves.length < cap) {
+            const cand = simplifyMoves(path.slice(0, g).concat(cached.moves));
+            if (cand.length < bestLen) { best = cand; bestLen = cand.length; }
+            if (cand.length < cap) cap = cand.length;
+          }
+          return false;
+        }
+        if (g + cached.lb >= cap) return false;
+      }
+      const h2 = Math.max(cornerSlice[cp * 24 + sp0], edgeSlice[ep0 * 24 + sp0]);
+      if (g + h2 >= cap) { p2cache.set(key, { lb: h2 }); return false; }
+      const r = solvePhase2b(cp, ep0, sp0, T, cap - g - 1, ctr, Infinity);
+      if (r.moves) {
+        p2cache.set(key, { moves: r.moves });
+        const cand = simplifyMoves(path.slice(0, g).concat(r.moves));
+        if (cand.length < bestLen) { best = cand; bestLen = cand.length; }
+        if (cand.length < cap) cap = cand.length;
+      } else if (r.exact) {
+        p2cache.set(key, { lb: cap - g });
+      }
+      return false;
+    }, true);
     if (ctr.n > ctr.limit) break;
   }
   return { moves: best, nodes: ctr.n - n0 };
@@ -1023,12 +1215,30 @@ function solveCube(cubie, nodeBudget) {
   ctr.limit = ctr.budget;
   let seedBest = null;
   if (fb) { seedBest = simplifyMoves(fb); best = seedBest; }
-  const views = [
-    { kind: 'id', share: 0.40 },
-    { kind: 'inv', share: 0.25 },
-    { kind: 'rot', rot: ROT_X, share: 0.175 },
-    { kind: 'rot', rot: ROT_Z, share: 0.175 },
-  ];
+  const views = TF_VIEWS === '6'
+    ? (TF_SHARES === 'equal'
+      ? [
+        { kind: 'id', share: 1 / 6 },
+        { kind: 'rot', rot: ROT_X, share: 1 / 6 },
+        { kind: 'inv', share: 1 / 6 },
+        { kind: 'rot', rot: ROT_Z, share: 1 / 6 },
+        { kind: 'invrot', rot: ROT_X, share: 1 / 6 },
+        { kind: 'invrot', rot: ROT_Z, share: 1 / 6 },
+      ]
+      : [
+        { kind: 'id', share: 0.28 },
+        { kind: 'rot', rot: ROT_X, share: 0.20 },
+        { kind: 'inv', share: 0.16 },
+        { kind: 'rot', rot: ROT_Z, share: 0.12 },
+        { kind: 'invrot', rot: ROT_X, share: 0.12 },
+        { kind: 'invrot', rot: ROT_Z, share: 0.12 },
+      ])
+    : [
+      { kind: 'id', share: 0.40 },
+      { kind: 'inv', share: 0.25 },
+      { kind: 'rot', rot: ROT_X, share: 0.175 },
+      { kind: 'rot', rot: ROT_Z, share: 0.175 },
+    ];
   let leftover = 0;
   for (let vi = 0; vi < views.length; vi++) {
     const remaining = nodeBudget - ctr.n;
@@ -1040,13 +1250,21 @@ function solveCube(cubie, nodeBudget) {
     let vc = cubie;
     if (view.kind === 'inv') vc = invertCubie(cubie);
     else if (view.kind === 'rot') vc = rotateCubie(cubie, view.rot);
-    const r = twoPhaseEnum2(vc, TABLES, ctr, view.kind === 'id' ? seedBest : null);
+    else if (view.kind === 'invrot') vc = invertCubie(rotateCubie(cubie, view.rot));
+    const r = TF_RANK === '3'
+      ? twoPhaseEnum4(vc, TABLES, ctr, view.kind === 'id' ? seedBest : null, best ? best.length : Infinity)
+      : TF_RANK === '2'
+      ? twoPhaseRanked2(vc, TABLES, ctr, view.kind === 'id' ? seedBest : null, best ? best.length : Infinity)
+      : TF_RANK === '1'
+        ? twoPhaseRanked(vc, TABLES, ctr, view.kind === 'id' ? seedBest : null, best ? best.length : Infinity)
+        : twoPhaseEnum2(vc, TABLES, ctr, view.kind === 'id' ? seedBest : null);
     ctr.limit = ctr.budget;
     leftover = Math.max(0, allowance - r.nodes);
     if (r.moves) {
       let sol = r.moves;
       if (view.kind === 'inv') sol = invertSolution(sol);
       else if (view.kind === 'rot') sol = mapSolutionBack(sol, view.rot);
+      else if (view.kind === 'invrot') sol = mapSolutionBack(invertSolution(sol), view.rot);
       if (!best || sol.length < best.length) best = sol;
     }
   }
@@ -1089,14 +1307,23 @@ function main() {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   const ids = readdirSync(I).sort();
-  for (const id of ids) {
+  let usedTotal = 0;
+  for (let idx = 0; idx < ids.length; idx++) {
+    const id = ids[idx];
     mkdirSync(join(O, id), { recursive: true });
     let out = '\n';
     let text = null;
     try { text = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim(); } catch { text = null; }
     const cubie = text !== null ? validateFacelet(text) : null;
     if (cubie && !isSolvedCubie(cubie)) {
-      const res = solveCube(cubie, NODE_BUDGET_PER_CUBE);
+      let budget = TF_BUDGET;
+      if (TF_GLOBAL_CAP > 0) {
+        const capTotal = Math.floor(TF_GLOBAL_CAP * ids.length / 10);
+        const reserve = 2000000 * (ids.length - idx - 1);
+        budget = Math.min(TF_BUDGET, Math.max(2000000, capTotal - usedTotal - reserve));
+      }
+      const res = solveCube(cubie, budget);
+      usedTotal += res.nodes;
       if (res.moves) out = res.moves.map(moveToString).join(' ') + '\n';
     }
     writeFileSync(join(O, id, 'solution.txt'), out);
@@ -1105,7 +1332,7 @@ function main() {
 
 export {
   faceletToCubie, cubieToFacelet, applyMoveTo, isSolvedCubie, validateFacelet, permParity,
-  buildTables, solveCube, twoPhase, twoPhaseEnum, twoPhaseTotal, twoPhaseEnum2, twoPhaseEnum3, solvePhase2b, moveToString,
+  buildTables, solveCube, twoPhase, twoPhaseEnum, twoPhaseTotal, twoPhaseEnum2, twoPhaseEnum3, twoPhaseRanked, twoPhaseRanked2, twoPhaseEnum4, solvePhase2b, moveToString,
   invertCubie, invertSolution, phase1DFS, firstSolution, searchTotal,
   rotateCubie, mapSolutionBack, ROT_X, ROT_Z, ROT_Y,
   buildPerimeter, perimeterLookup, hashCubie,
