@@ -74,6 +74,25 @@ const TF_PASS3MIN = process.env.TF_PASS3MIN ? parseInt(process.env.TF_PASS3MIN, 
 let TF_PASS3CAP = process.env.TF_PASS3CAP ? parseInt(process.env.TF_PASS3CAP, 10) : 120000000; // Track 839: total Pass 3 node budget per 10 cubes (wall guard)
 let TF_GLOBAL_CAP = process.env.TF_GLOBAL_CAP ? parseInt(process.env.TF_GLOBAL_CAP, 10) : 500000000;
 
+// ============================== Track G config ==============================
+// Track P (d): half Pass 2 + Pass 3 OFF, baked defaults. Base = Track G solver-g.ts (diff vs shipped: TG knob block only, verified).
+// TG_PASS2: '1' = shipped Pass 2 (bound-13 identity, worst-first);
+//           '0' = skip Pass 2 entirely (its nodes go to Pass 3 via the global cap);
+//           'half' = Pass 2 for the worst half of eligible cubes only.
+// TG_PASS3CAP: Pass 3 node sub-cap per 10 cubes (default 120M = shipped).
+// TG_PASS3MIN: Pass 3 eligibility floor (default 19 = shipped).
+// TG_WALL_STOP_MS: wall-clock guard, ms from process start (default 0 = OFF).
+//   When > 0, no NEW Pass 2/3 improvement is started after the deadline;
+//   Pass-1 answers are always already written, so the guard can only cost
+//   score, never correctness. NOTE: enabling the guard makes the solving
+//   path wall-dependent; determinism must be verified x2 whenever it is on.
+//   Default OFF keeps the solver fully node-count deterministic.
+
+const TG_PASS2 = process.env.TG_PASS2 ?? 'half'; // Track P (d): baked default half Pass 2
+const TG_PASS3CAP_EFF = process.env.TG_PASS3CAP ? parseInt(process.env.TG_PASS3CAP, 10) : 0; // Track P (d): baked default Pass 3 OFF
+const TG_PASS3MIN_EFF = process.env.TG_PASS3MIN ? parseInt(process.env.TG_PASS3MIN, 10) : TF_PASS3MIN;
+const TG_WALL_STOP_MS = process.env.TG_WALL_STOP_MS ? parseInt(process.env.TG_WALL_STOP_MS, 10) : 0;
+
 // ============================== cubie model ==============================
 // Corners: 0 URF, 1 UFL, 2 ULB, 3 UBR, 4 DFR, 5 DLF, 6 DBL, 7 DRB
 // Edges:   0 UR, 1 UF, 2 UL, 3 UB, 4 DR, 5 DF, 6 DL, 7 DB, 8 FR, 9 FL, 10 BL, 11 BR
@@ -1437,6 +1456,8 @@ function moveToString(m) {
   return p === 0 ? f : p === 1 ? f + '2' : f + "'";
 }
 function main() {
+  const TG_T0 = Date.now(); // Track G wall guard origin (process start, incl. table build).
+  const tgWallLeft = () => TG_WALL_STOP_MS <= 0 || (Date.now() - TG_T0) < TG_WALL_STOP_MS;
   TABLES = buildTables();
   initWasm(TABLES);
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -1478,22 +1499,33 @@ function main() {
     if (process.env.TF_DEBUG) console.error('DEBUG improve ' + job.id + ' view=' + view.kind + ' best=' + job.best.length + ' usedTotal=' + usedTotal);
     return rb.nodes;
   }
-  const order2 = jobs.filter(j => j.cubie && j.best && j.viewBestLen && j.viewBestLen[0] <= j.best.length + TF_B13MARGIN)
+  // Track G: Pass 2 (bound-13 identity) is policy-gated. '0' skips it so its
+  // nodes stay in the global pool for Pass 3; 'half' runs it for the worst
+  // half of eligible cubes only. Default '1' = shipped behaviour.
+  let order2 = jobs.filter(j => j.cubie && j.best && j.viewBestLen && j.viewBestLen[0] <= j.best.length + TF_B13MARGIN)
     .sort((a, b) => (b.best.length - a.best.length) || ((a.viewNodes ? a.viewNodes[0] : 0) - (b.viewNodes ? b.viewNodes[0] : 0)) || (a.id < b.id ? -1 : 1));
-  for (const job of order2) {
-    const remaining = capTotal - usedTotal;
-    if (remaining <= 0) break;
-    tryImprove(job, { kind: 'id' }, Math.min(TF_B13CAP, remaining));
+  if (TG_PASS2 === 'half') order2 = order2.slice(0, Math.ceil(order2.length / 2));
+  if (TG_PASS2 !== '0') {
+    for (const job of order2) {
+      if (!tgWallLeft()) break;
+      const remaining = capTotal - usedTotal;
+      if (remaining <= 0) break;
+      tryImprove(job, { kind: 'id' }, Math.min(TF_B13CAP, remaining));
+    }
   }
-  // Pass 3: remaining views on cubes still >= TF_PASS3MIN, bounded by a
+  // Pass 3: remaining views on cubes still >= TG_PASS3MIN_EFF, bounded by a
   // dedicated node sub-cap so worst-case wall stays inside the grader limit.
-  const pass3CapTotal = Math.floor(TF_PASS3CAP * ids.length / 10);
+  // Track G: sub-cap / floor are env-overridable; the pool is fed by whatever
+  // Pass 2 did not spend (global capTotal is shared).
+  const pass3CapTotal = Math.floor(TG_PASS3CAP_EFF * ids.length / 10);
   let pass3Used = 0;
   const pass3Views = [{ kind: 'inv' }, { kind: 'rot', rot: ROT_X }, { kind: 'rot', rot: ROT_Z }, { kind: 'invrot', rot: ROT_X }, { kind: 'invrot', rot: ROT_Z }];
-  const order3 = jobs.filter(j => j.cubie && j.best && j.best.length >= TF_PASS3MIN)
+  const order3 = jobs.filter(j => j.cubie && j.best && j.best.length >= TG_PASS3MIN_EFF)
     .sort((a, b) => (b.best.length - a.best.length) || (a.id < b.id ? -1 : 1));
   for (const job of order3) {
+    if (!tgWallLeft()) break;
     for (const view of pass3Views) {
+      if (!tgWallLeft()) break;
       const remaining = Math.min(capTotal - usedTotal, pass3CapTotal - pass3Used);
       if (remaining <= 0) break;
       pass3Used += tryImprove(job, view, Math.min(TF_B13CAP, remaining));
